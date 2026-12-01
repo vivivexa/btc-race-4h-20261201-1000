@@ -30,9 +30,9 @@ and pool price impact. No real money, no network, no wall clock.
 
 ## Evidence
 
-Dev window (official grade-local): net PnL +$149.46 over 258 trades,
-0 rejected, 0.23% max drawdown, profitable in both halves of the
-window (+$70.45 / +$79.01).
+Dev window (official grade-local): net PnL +$150.65 over 284 trades,
+0 rejected, 0.24% max drawdown, profitable in both halves of the
+window (+$70.96 / +$79.69).
 
 Race engine, paired against the v1 engine on 333 held-out 4-hour BTC
 windows with an exact replay of the harness fill model, scored
