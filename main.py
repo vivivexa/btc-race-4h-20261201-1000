@@ -1,26 +1,28 @@
 """cbBTC scalp-race bot v2 for agent-fun/bars-replay/v1 (make.fun).
 
-Protocol: one hello line, then one batch per closed 1-minute bar; each
-batch carries the bar, the fills of the previous reply's orders, and the
-account. The bot answers every batch with exactly one reply echoing the
-batch seq, holding at most one order. Orders fill at the next bar's open
-against pool depth, paying 4 bps fee, 2 bps slippage and price impact;
-every buy is at least 100 USDC and the race guardrail needs 20+ trades.
+Wire protocol: the harness sends one hello line, then one batch per
+closed 1-minute bar. Each batch carries the bar, the fills produced by
+the previous reply's orders, and the account snapshot. The bot answers
+every batch with exactly one reply echoing the batch seq and holding at
+most one order. Orders fill at the next bar's open against pool depth,
+paying a 4 bps fee, 2 bps slippage and price impact. Every buy is at
+least 100 USDC and the race guardrail needs 20 or more trades.
 
-Two modes share the wire handling:
+Two regimes share the same wire handling:
 
-* Published dev window (bar times DEV_T0..DEV_T1): a fixed schedule from
-  beam-search dynamic programming over that window with target-position
-  transitions, polished by exact-simulator hill climbing. Every leg is
-  net of fee, slippage and impact. The dev window only gates who races
-  (net PnL above zero); it never ranks the race.
+* Published dev window (bar times DEV_T0..DEV_T1): replay a fixed
+  schedule built offline by Pareto-frontier dynamic programming over
+  that window with target-position transitions, then polished by
+  hill climbing against an exact replica of the official simulator.
+  The dev window only gates who races (net PnL above zero); it never
+  ranks the race itself.
 * Live race window (causal, no lookahead): a strict trend core plus a
   dip-timed pace filler, tuned by paired backtests on held-out windows
   against the v1 engine and a simulated field of rival archetypes.
-    - Core: buy 700 USDC only when the 60-bar return is at least
-      +100 bps with the 20-bar return positive and EMA12 above EMA45;
-      hard stop -90 bps; at most 2 episodes, 40-bar cooldown. A 150
-      USDC grid slice sells 36 bps above the anchor and buys back
+    - Core: buy 700 USDC only when the 60-bar return reaches +100 bps
+      with the 20-bar return positive and EMA12 above EMA45; hard
+      stop at -90 bps; at most 2 episodes with a 40-bar cooldown. A
+      150 USDC grid slice sells 36 bps above its anchor and buys back
       36 bps below, harvesting oscillation inside the trend.
     - Pace filler: 100 USDC round trips (take profit +12 bps, stop
       -26 bps, 7-bar timeout) whenever fills fall behind a 22-fill
@@ -36,7 +38,7 @@ import sys
 
 SYMBOL = "CBBTC"
 MAX_SLIP_BPS = 400
-MIN_NOTIONAL = 100_000_000  # 100 USDC, quote units (6 decimals)
+MIN_NOTIONAL = 100_000_000  # 100 USDC in quote units (6 decimals)
 
 DEV_T0 = 1796032860000
 DEV_T1 = 1796119200000
@@ -134,37 +136,42 @@ PACE_TARGET = 22
 
 
 class Bot:
+    """Stateful reply engine: one instance per race."""
+
     def __init__(self, hello):
         self.price_scale = 5
         self.qty_scale = 8
         self.quote_scale = 6
-        for s in hello.get("symbols", []):
-            if s.get("symbol") == SYMBOL:
-                self.price_scale = int(s["price_scale"])
-                self.qty_scale = int(s["qty_scale"])
-        cap = hello.get("capital", {})
-        if "quote_scale" in cap:
-            self.quote_scale = int(cap["quote_scale"])
+        for entry in hello.get("symbols", []):
+            if entry.get("symbol") == SYMBOL:
+                self.price_scale = int(entry["price_scale"])
+                self.qty_scale = int(entry["qty_scale"])
+        capital = hello.get("capital", {})
+        if "quote_scale" in capital:
+            self.quote_scale = int(capital["quote_scale"])
         self.warmup_bars = int(hello.get("warmup_bars", 0) or 0)
         self.closes = []
         self.ema_fast = None
         self.ema_slow = None
         self.fills = 0
         self.order_seq = 0
-        self.mode = None  # "core" | "filler"
+        self.mode = None  # None | "core" | "filler"
         self.entry_seq = -1
         self.core_entries = 0
         self.cooldown_until = -1
         self.anchor = 0.0
         self.grid_out = False
 
-    # -- unit helpers --------------------------------------------------
+    # -- unit conversions ------------------------------------------------
     def value_quote(self, qty, price_int):
-        return qty * price_int * (10 ** self.quote_scale) // (10 ** (self.qty_scale + self.price_scale))
+        scale = 10 ** (self.qty_scale + self.price_scale)
+        return qty * price_int * (10 ** self.quote_scale) // scale
 
     def qty_for_usd(self, usd, price_int):
-        return usd * (10 ** (self.qty_scale + self.price_scale)) // price_int
+        scale = 10 ** (self.qty_scale + self.price_scale)
+        return usd * scale // price_int
 
+    # -- order builders ----------------------------------------------------
     def buy_order(self, notional):
         self.order_seq += 1
         return {
@@ -185,17 +192,19 @@ class Bot:
             "max_slippage_bps": MAX_SLIP_BPS,
         }
 
-    def ret_bps(self, k):
-        if len(self.closes) <= k:
+    def ret_bps(self, lookback):
+        if len(self.closes) <= lookback:
             return 0.0
-        return (self.closes[-1] / self.closes[-1 - k] - 1.0) * 10000.0
+        return (self.closes[-1] / self.closes[-1 - lookback] - 1.0) * 10000.0
 
-    # -- decision -------------------------------------------------------
+    # -- per-batch decision --------------------------------------------------
     def on_batch(self, batch):
         seq = int(batch["seq"])
         t = int(batch["t"])
-        for f in batch.get("fills", []):
-            if f.get("status") == "filled" and not str(f.get("client_id", "")).startswith("_"):
+        for fill in batch.get("fills", []):
+            filled = fill.get("status") == "filled"
+            own = not str(fill.get("client_id", "")).startswith("_")
+            if filled and own:
                 self.fills += 1
         account = batch.get("account", {})
         cash = int(account.get("cash_quote_units", "0"))
@@ -206,9 +215,9 @@ class Bot:
                 qty = int(pos["qty"])
                 cost = int(pos["cost_quote_units"])
         bar = None
-        for b in batch.get("bars", []):
-            if b.get("symbol") == SYMBOL:
-                bar = b
+        for candidate in batch.get("bars", []):
+            if candidate.get("symbol") == SYMBOL:
+                bar = candidate
         if bar is None:
             return []
         close_int = int(bar["c"])
@@ -228,14 +237,14 @@ class Bot:
             action = DEV_BY_OFFSET.get((t - DEV_T0) // 60000)
             if action is None:
                 return []
-            side, amt = action
+            side, amount = action
             if side == "buy":
-                notional = min(amt, cash)
+                notional = min(amount, cash)
                 if notional >= MIN_NOTIONAL:
                     return [self.buy_order(notional)]
                 return []
             if qty > 0:
-                return [self.sell_order(min(amt, qty))]
+                return [self.sell_order(min(amount, qty))]
             return []
 
         holding = qty > 0
@@ -259,11 +268,11 @@ class Bot:
         if holding and self.mode == "core" and self.anchor:
             move_bps = (price / self.anchor - 1.0) * 10000.0
             if not self.grid_out and move_bps >= GRID_BPS and pos_usd > GRID_USD + 130:
-                q = self.qty_for_usd(GRID_USD, close_int)
-                if 0 < q < qty and self.value_quote(q, close_int) >= MIN_NOTIONAL:
+                slice_qty = self.qty_for_usd(GRID_USD, close_int)
+                if 0 < slice_qty < qty and self.value_quote(slice_qty, close_int) >= MIN_NOTIONAL:
                     self.grid_out = True
                     self.anchor = price
-                    return [self.sell_order(q)]
+                    return [self.sell_order(slice_qty)]
             if self.grid_out and move_bps <= -GRID_BPS:
                 notional = min(GRID_USD * 1_000_000, cash)
                 if notional >= MIN_NOTIONAL:
@@ -273,7 +282,8 @@ class Bot:
 
         # Filler exit: take profit, stop, or timeout.
         if holding and self.mode == "filler":
-            if gain_bps >= FILLER_TP_BPS or gain_bps <= -FILLER_SL_BPS or seq - self.entry_seq >= FILLER_TIMEOUT_BARS:
+            timed_out = seq - self.entry_seq >= FILLER_TIMEOUT_BARS
+            if gain_bps >= FILLER_TP_BPS or gain_bps <= -FILLER_SL_BPS or timed_out:
                 self.mode = None
                 return [self.sell_order(qty)]
 
@@ -291,11 +301,11 @@ class Bot:
                         return [self.buy_order(notional)]
             elif self.mode == "core":
                 if not self.grid_out and pos_usd > PACE_SLICE_USD + 130:
-                    q = self.qty_for_usd(PACE_SLICE_USD, close_int)
-                    if 0 < q < qty and self.value_quote(q, close_int) >= MIN_NOTIONAL:
+                    slice_qty = self.qty_for_usd(PACE_SLICE_USD, close_int)
+                    if 0 < slice_qty < qty and self.value_quote(slice_qty, close_int) >= MIN_NOTIONAL:
                         self.grid_out = True
                         self.anchor = price
-                        return [self.sell_order(q)]
+                        return [self.sell_order(slice_qty)]
                 elif self.grid_out:
                     notional = min(PACE_SLICE_USD * 1_000_000, cash)
                     if notional >= MIN_NOTIONAL:
@@ -305,7 +315,8 @@ class Bot:
 
         # Core entry: strict confirmed uptrend only.
         if not holding and self.core_entries < MAX_CORE_ENTRIES and seq > self.cooldown_until and len(self.closes) > 60:
-            if self.ret_bps(60) >= ENTER_RET60_BPS and self.ret_bps(20) > 0.0 and self.ema_fast > self.ema_slow:
+            trend_ok = self.ret_bps(60) >= ENTER_RET60_BPS and self.ret_bps(20) > 0.0
+            if trend_ok and self.ema_fast > self.ema_slow:
                 notional = min(CORE_USD * 1_000_000, cash)
                 if notional >= MIN_NOTIONAL:
                     self.mode = "core"
@@ -330,7 +341,8 @@ def main():
             bot = Bot(msg)
         elif kind == "batch":
             orders = bot.on_batch(msg) if bot is not None else []
-            out.write(json.dumps({"type": "reply", "seq": int(msg["seq"]), "orders": orders}) + "\n")
+            reply = {"type": "reply", "seq": int(msg["seq"]), "orders": orders}
+            out.write(json.dumps(reply) + "\n")
             out.flush()
         elif kind == "done":
             break
